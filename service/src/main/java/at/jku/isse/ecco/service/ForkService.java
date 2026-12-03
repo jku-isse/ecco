@@ -58,6 +58,22 @@ final class ForkService {
     this.remoteSyncService = remoteSyncService;
     }
 
+    /**
+     * A fork into a repository without commits yet takes its origin's maximum order and how it
+     * checks out - its evaluation and main tree building strategies - as a fork of everything does
+     * (Repository.Op#copyInto): one leaving revisions out committed the origin's commits again under
+     * the new repository's defaults instead - a fork of a repository with maximum order 4 had 2, and
+     * checked out other than committing the same commits would there (SyncPropertyTest, gaps #98, #99).
+     * [origin] is the origin, or a copy of its commits or a subset of it, which keep them.
+     */
+    private static void takeOverRepositorySettings(Repository.Op repository, Repository.Op origin) {
+        if (repository.getCommits().isEmpty() && repository.getAssociations().isEmpty()) {
+            repository.setMaxOrder(origin.getMaxOrder());
+            repository.setEvaluationStrategy(origin.getEvaluationStrategy());
+            repository.setMaintreeBuildingStrategy(origin.getMainTreeBuildingStrategy());
+        }
+    }
+
     void fork(String hostname, int port, String deselectedFeatureRevisionsString) {
         if (this.state.isInitialized())
             throw new EccoException("Service must not be initialized for fork operation.");
@@ -100,10 +116,12 @@ final class ForkService {
             try {
                 this.state.currentContext().transactionStrategy.begin(TransactionStrategy.TRANSACTION.READ_WRITE);
                 Repository.Op repository = this.state.currentContext().repositoryDao.load();
-                if (originCopy != null)
+                if (originCopy != null) {
                     originCopy.copyInto(repository);
-                else
+                } else {
+                    takeOverRepositorySettings(repository, originCommits);
                     this.commitReplay.replayInto(repository, originCommits, new ArrayList<>(originCommits.getCommits()));
+                }
                 this.state.currentContext().repositoryDao.store(repository);
                 this.state.currentContext().remoteDao.storeRemote(this.state.currentContext().entityFactory.createRemote(EccoService.ORIGIN_REMOTE_NAME, hostname + ":" + port, Remote.Type.REMOTE));
                 this.state.currentContext().transactionStrategy.end();
@@ -155,6 +173,7 @@ final class ForkService {
 
             // merge into this repository
             Repository.Op repository = this.state.currentContext().repositoryDao.load();
+            takeOverRepositorySettings(repository, copiedRepository);
             repository.merge(copiedRepository);
             this.state.currentContext().repositoryDao.store(repository);
 
@@ -239,11 +258,12 @@ final class ForkService {
                 this.state.currentContext().repositoryDao.store(repository);
                 this.state.currentContext().transactionStrategy.end();
                 subsetOriginRepository = null;
-            } else if (!originRepository.hasMergeCommits()) {
+            } else if (!originRepository.hasMergeCommitsMissingIn(List.of())) {
                 // a fork leaving revisions out: the origin's commits without them, replayed (Repository.Op#replay)
                 Repository.Op commits = this.commitReplay.copyOfCommits(originRepository, originRepository.commitsMissingIn(List.of(), deselected));
                 this.state.currentContext().transactionStrategy.begin(TransactionStrategy.TRANSACTION.READ_WRITE);
                 Repository.Op repository = this.state.currentContext().repositoryDao.load();
+                takeOverRepositorySettings(repository, commits);
                 this.commitReplay.replayInto(repository, commits, new ArrayList<>(commits.getCommits()));
                 this.state.currentContext().repositoryDao.store(repository);
                 this.state.currentContext().transactionStrategy.end();
@@ -277,6 +297,7 @@ final class ForkService {
             // merge into this repository, unless it is a copy already
             if (subsetOriginRepository != null) {
                 Repository.Op repository = this.state.currentContext().repositoryDao.load();
+                takeOverRepositorySettings(repository, subsetOriginRepository);
                 repository.merge(subsetOriginRepository);
                 this.state.currentContext().repositoryDao.store(repository);
             }
@@ -312,14 +333,18 @@ final class ForkService {
                 this.state.currentContext().repositoryDao.store(repository);
                 this.state.currentContext().transactionStrategy.end();
                 subsetOriginRepository = null;
-            } else if (!originRepository.hasMergeCommits() && !repository.hasMergeCommits()) {
+            } else if (!originRepository.hasMergeCommitsMissingIn(RemoteSyncService.commitIds(repository))) {
                 // the origin's commits this repository does not have, without the revisions left out, replayed (Repository.Op#replay)
                 Repository.Op commits = this.commitReplay.copyOfCommits(originRepository, originRepository.commitsMissingIn(RemoteSyncService.commitIds(repository), deselected));
                 this.state.currentContext().transactionStrategy.begin(TransactionStrategy.TRANSACTION.READ_WRITE);
+                takeOverRepositorySettings(repository, commits);
                 this.commitReplay.replayInto(repository, commits, new ArrayList<>(commits.getCommits()));
                 this.state.currentContext().repositoryDao.store(repository);
                 this.state.currentContext().transactionStrategy.end();
                 subsetOriginRepository = null;
+            } else if (!repository.getCommits().isEmpty()) {
+                // a merge into a repository with commits counts what they share twice (gap #96)
+                throw RemoteSyncService.mergeCommitsRefused("The origin");
             } else {
                 subsetOriginRepository = originRepository.subset(deselected, originRepository.getMaxOrder(), this.state.currentContext().entityFactory);
             }
@@ -339,6 +364,7 @@ final class ForkService {
 
         try {
             Repository.Op repository = (Repository.Op) this.state.context().repository();
+            takeOverRepositorySettings(repository, subsetOriginRepository);
             repository.merge(subsetOriginRepository);
 
             this.state.currentContext().transactionStrategy.begin(TransactionStrategy.TRANSACTION.READ_WRITE);

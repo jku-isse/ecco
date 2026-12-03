@@ -59,7 +59,11 @@ public class GitImportCommandTest {
         });
     }
 
-    /** Without an LLM every commit has the features of the first, BASE; a second import goes on from the repository's latest commit. */
+    /**
+     * Without an LLM nothing names a later commit's features: proposed the features of the first, BASE,
+     * again, it stops (FR-M4d) - imported with BASE, the lines it changed checked out for BASE no more.
+     * A second import goes on from the repository's latest commit.
+     */
     @Test
     @Timeout(120)
     public void importsARangeAndGoesOnLater(@TempDir Path tmp) throws Exception {
@@ -67,13 +71,54 @@ public class GitImportCommandTest {
         Path home = Files.createDirectories(tmp.resolve("home"));
         assertEquals(0, MainTestAccess.run(new String[]{"init"}, home));
 
-        assertEquals(0, MainTestAccess.run(new String[]{"git-import", "../clone", "--to", "v2"}, home));
-        assertEquals(List.of("first [BASE]", "second [BASE]"), commits(home));
+        assertEquals(1, MainTestAccess.run(new String[]{"git-import", "../clone", "--to", "v2"}, home));
+        assertEquals(List.of("first [BASE]"), commits(home));
 
-        // the repository has commits: the run starts from the latest one's features - it started from
-        // none, and the commit was refused for having no feature
-        assertEquals(0, MainTestAccess.run(new String[]{"git-import", "../clone", "--from", ids.get("third").substring(0, 7)}, home));
-        assertEquals(List.of("first [BASE]", "second [BASE]", "third [BASE]"), commits(home));
+        // the repository has commits: the run starts from the latest one's features, BASE, which it
+        // skips - from none, the commit was refused for having no feature
+        assertEquals(0, MainTestAccess.run(new String[]{"git-import", "../clone", "--from", ids.get("second").substring(0, 7), "--on-review", "skip"}, home));
+        assertEquals(List.of("first [BASE]"), commits(home));
+    }
+
+    /**
+     * Without an LLM a person names the features of the commits in a file, as on the GUI's review
+     * screen: each commit is imported with its line's configuration - a commit by id, its beginning
+     * or a tag - and a commit not named stops as before.
+     */
+    @Test
+    @Timeout(120)
+    public void theFeaturesOfCommitsAreNamedInAFile(@TempDir Path tmp) throws Exception {
+        Map<String, String> ids = gitHistory(tmp.resolve("clone"), Map.of("third", "v3"), "first", "second", "third", "fourth");
+        Path home = Files.createDirectories(tmp.resolve("home"));
+        assertEquals(0, MainTestAccess.run(new String[]{"init"}, home));
+        Files.writeString(home.resolve("features.txt"), "# the features of each commit\n"
+                + ids.get("second").substring(0, 8) + ": BASE, SECOND\n\nv3 : BASE, SECOND, THIRD\n");
+
+        assertEquals(1, MainTestAccess.run(new String[]{"git-import", "../clone", "--configurations", "features.txt"}, home), "fourth is not named");
+        assertEquals(List.of("first [BASE]", "second [BASE, SECOND]", "third [BASE, SECOND, THIRD]"), commits(home));
+
+        // named again as imported before: the line of the file loses the lines fourth changes
+        Files.writeString(home.resolve("again.txt"), ids.get("fourth") + ": BASE, SECOND, THIRD\n");
+        assertEquals(1, MainTestAccess.run(new String[]{"git-import", "../clone", "--from", ids.get("fourth"), "--configurations", "again.txt"}, home));
+        Files.writeString(home.resolve("again.txt"), ids.get("fourth") + ": BASE, SECOND, THIRD'\n");
+        assertEquals(0, MainTestAccess.run(new String[]{"git-import", "../clone", "--from", ids.get("fourth"), "--configurations", "again.txt"}, home));
+        assertEquals(4, commits(home).size());
+    }
+
+    /** A file that names a commit the clone does not have, one twice, or a line without a configuration imports nothing. */
+    @Test
+    @Timeout(120)
+    public void aFileItCannotReadImportsNothing(@TempDir Path tmp) throws Exception {
+        Map<String, String> ids = gitHistory(tmp.resolve("clone"), Map.of(), "first", "second");
+        Path home = Files.createDirectories(tmp.resolve("home"));
+        assertEquals(0, MainTestAccess.run(new String[]{"init"}, home));
+        String second = ids.get("second");
+        for (String content : List.of("nosuch: A\n", second + "\n", second + ":\n", second + ": A\n" + second.substring(0, 7) + ": B\n")) {
+            Files.writeString(home.resolve("features.txt"), content);
+            assertEquals(1, MainTestAccess.run(new String[]{"git-import", "../clone", "--configurations", "features.txt"}, home), content);
+        }
+        assertEquals(1, MainTestAccess.run(new String[]{"git-import", "../clone", "--configurations", "missing.txt"}, home));
+        assertEquals(List.of(), commits(home));
     }
 
     /** Only the tagged commits are committed; those before the first are part of BASE, those between go into the next tagged one. */
@@ -84,9 +129,9 @@ public class GitImportCommandTest {
         Path home = Files.createDirectories(tmp.resolve("home"));
         assertEquals(0, MainTestAccess.run(new String[]{"init"}, home));
 
-        assertEquals(0, MainTestAccess.run(new String[]{"git-import", "../clone", "--tagged-only"}, home));
-
-        assertEquals(List.of("second [BASE]", "fourth [BASE]"), commits(home), "fifth, after the last tag, left out");
+        // without an LLM, the second tagged commit would be BASE again: it stops (FR-M4d)
+        assertEquals(1, MainTestAccess.run(new String[]{"git-import", "../clone", "--tagged-only"}, home));
+        assertEquals(List.of("second [BASE]"), commits(home));
     }
 
     @Test
@@ -134,13 +179,15 @@ public class GitImportCommandTest {
 
     @Test
     @Timeout(120)
-    public void aFailedSuggestionIsImportedAsProposed(@TempDir Path tmp) throws Exception {
+    public void aFailedSuggestionIsNotImportedWithTheFeaturesOfTheCommitBefore(@TempDir Path tmp) throws Exception {
         gitHistory(tmp.resolve("clone"), Map.of(), "first", "second", "third");
         Path home = repository(tmp);
 
-        command(home, new StringWriter(), failingOn("second")).run(arguments(home, "import"));
-
-        assertEquals(List.of("first [BASE]", "second [BASE]", "third [BASE, THIRD]"), commits(home));
+        // proposed BASE again, as the commit before: imported, the lines it changes would be lost (FR-M4d)
+        CliException stopped = assertThrows(CliException.class, () -> command(home, new StringWriter(), failingOn("second")).run(arguments(home, "import")));
+        assertTrue(stopped.getMessage().contains("its suggestion failed. [BASE] was imported before"), stopped.getMessage());
+        assertTrue(stopped.getMessage().contains("--on-review import does not import such a commit"), stopped.getMessage());
+        assertEquals(List.of("first [BASE]"), commits(home));
     }
 
     @Test
@@ -160,6 +207,25 @@ public class GitImportCommandTest {
         assertEquals(List.of(), commits(home));
     }
 
+    /** Code goes to a server that is not on this machine only with --llm-allow-remote (gap #90). */
+    @Test
+    @Timeout(120)
+    public void asksBeforeSendingCodeToAnotherMachine(@TempDir Path tmp) throws Exception {
+        gitHistory(tmp.resolve("clone"), Map.of(), "first", "second");
+        Path home = repository(tmp);
+        Map<String, Object> remote = new HashMap<>(arguments(home, "stop").getAttrs());
+        remote.put(GitImportCommand.stripDashes(GitImportCommand.FLAG_LLM_ENDPOINT), "http://llm.example.invalid:11434");
+
+        CliException refused = assertThrows(CliException.class,
+                () -> command(home, new StringWriter(), commit -> suggesting(commit.getMessage().toUpperCase())).run(new Namespace(remote)));
+        assertTrue(refused.getMessage().contains("llm.example.invalid") && refused.getMessage().contains(GitImportCommand.FLAG_LLM_ALLOW_REMOTE), refused.getMessage());
+        assertEquals(List.of(), commits(home));
+
+        remote.put(GitImportCommand.stripDashes(GitImportCommand.FLAG_LLM_ALLOW_REMOTE), true);
+        command(home, new StringWriter(), commit -> suggesting(commit.getMessage().toUpperCase())).run(new Namespace(remote));
+        assertEquals(2, commits(home).size());
+    }
+
     private static GitImportCommand command(Path home, StringWriter out, Function<GitCommitInfo, GitImport.Suggested> suggester) {
         EccoService service = new EccoService();
         service.setBaseDir(home);
@@ -173,6 +239,8 @@ public class GitImportCommandTest {
         arguments.put(GitImportCommand.CLONE_KEY, "../clone");
         arguments.put(GitImportCommand.stripDashes(GitImportCommand.FLAG_LLM), true);
         arguments.put(GitImportCommand.stripDashes(GitImportCommand.FLAG_LLM_MODEL), "stub");
+        // a server on this machine, not the one of the preferences (which may be another machine's)
+        arguments.put(GitImportCommand.stripDashes(GitImportCommand.FLAG_LLM_ENDPOINT), "http://localhost:11434");
         arguments.put(GitImportCommand.stripDashes(GitImportCommand.FLAG_TAGGED_ONLY), false);
         arguments.put(GitImportCommand.stripDashes(GitImportCommand.FLAG_ON_REVIEW), onReview);
         arguments.put(ProgramConstants.START_DIR, home);

@@ -1,5 +1,6 @@
 package at.jku.isse.ecco.gui.view.operation;
 
+import at.jku.isse.ecco.gui.common.InitialDirectory;
 import at.jku.isse.ecco.gui.common.PluginNames;
 import at.jku.isse.ecco.gui.common.ConstraintWarnings;
 import at.jku.isse.ecco.adapter.CommitCancelledException;
@@ -271,8 +272,7 @@ public class CommitView extends OperationView implements EccoListener {
 			directoryChooser.setTitle("Select the Parent Folder Containing the Variant Folders to Commit");
 			Path initialDir = folderData.isEmpty() ? service.getBaseDir() : Paths.get(folderData.get(folderData.size() - 1).getFolder()).getParent();
 			try {
-				if (initialDir != null && Files.exists(initialDir) && Files.isDirectory(initialDir))
-					directoryChooser.setInitialDirectory(initialDir.toFile());
+				directoryChooser.setInitialDirectory(InitialDirectory.of(initialDir));
 			} catch (Exception ignored) {
 			}
 			final File selectedDirectory = directoryChooser.showDialog(this.getScene().getWindow());
@@ -364,6 +364,11 @@ public class CommitView extends OperationView implements EccoListener {
 							String configurationString = entry.getConfiguration();
 							String commitMessage = entry.getCommitMessage();
 							long startMillis = System.currentTimeMillis();
+							// warned in the log, as the command line does: the folders are committed in one go (FR-M4d)
+							String recommit = recommitWarning(configurationString != null && !configurationString.isEmpty()
+									? configurationString : CommitView.this.service.getConfigStringFromFile(Paths.get(entry.getFolder())));
+							if (!recommit.isEmpty())
+								Platform.runLater(() -> CommitView.this.logArea.appendText("WARNING: " + recommit + System.lineSeparator()));
 							if (configurationString != null && !configurationString.isEmpty())
 								lastCommit = CommitView.this.service.commit(commitMessage, configurationString);
 							else
@@ -413,6 +418,17 @@ public class CommitView extends OperationView implements EccoListener {
 			this.track(commitTask, "The commits");
 			new Thread(commitTask).start();
 		});
+	}
+
+	/** The warning for committing [configuration] again with other content, or "" (FR-M4d). */
+	private String recommitWarning(String configuration) {
+		if (configuration == null || configuration.isBlank())
+			return "";
+		try {
+			return EccoService.describeRecommit(configuration, this.service.recommitDifferences(configuration));
+		} catch (RuntimeException e) {
+			return ""; // the commit reports a configuration it cannot take
+		}
 	}
 
 	/** By name, the numbers in it by value: "v2" before "v10". Package-visible for testing. */
